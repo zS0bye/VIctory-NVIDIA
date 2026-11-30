@@ -740,8 +740,14 @@ fn window_card_most() -> u64 {
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
-/// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 8 GiB
-/// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
+/// bytes: none when it is not known or below 6.5 GiB; 14% of it, at most
+/// 1024 MiB, from there on. It was 9% from 8 GiB on, which an 8 GB card never
+/// reaches: an RTX 3050 8 GB reports a budget of 7,142 MB, so it got none and
+/// every window stayed in the PC's memory. At 1024 there, Series S with DLSS
+/// Performance on a 16 GB PC went from 11.1 to 13.9 fps median in the world
+/// (10% worst 5.3 to 7.7) over 240 s, the card at 6.76 GB of its budget and
+/// no first upload refused (2026-11-30, logs victory-nvidia-20261130-121610
+/// / -191834). 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
 /// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
 /// title's allocator off the bus: the release build's gameplay went from
 /// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
@@ -756,7 +762,7 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
         Some(mb) if mb >= 20 * 1024 => 5120,
         Some(mb) if mb > 12 * 1024 => 2560,
-        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= 6 * 1024 + 512 => (mb * 14 / 100).min(1024),
         _ => 0,
     }
 }
@@ -10656,8 +10662,10 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
-        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
-        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
+        // 8 GB cards, whose budget is below 8 GiB (an RTX 3050's: 7,142 MB).
+        assert_eq!(super::default_window_card_mb(Some(7142 << 20)), 999);
+        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1024);
         assert_eq!(super::default_window_card_mb(Some(12 * GIB)), 1024);
         // 16 GB cards (an RX 9060 XT's budget: 15,450 MB), and 24 GB and more.
         assert_eq!(super::default_window_card_mb(Some(13 * GIB)), 2560);
