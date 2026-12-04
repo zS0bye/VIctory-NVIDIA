@@ -7451,9 +7451,10 @@ fn late_line(frames: f64) {
     fill_wait::log(frames);
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
+        let skipped = crate::shadow::merge_once_skipped() as f64 / frames;
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
-             {runs:.0} changed runs, {:.2} MB",
+             {runs:.0} changed runs, {:.2} MB; {skipped:.0} pages left alone as merged in part already (VICTORY_MERGE_ONCE)",
             bytes / (1 << 20) as f64
         );
     }

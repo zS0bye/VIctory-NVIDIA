@@ -65,6 +65,11 @@ pub(crate) struct Shadow {
     /// after which it was last copied (0: never). Written under `copy_lock`,
     /// read lock-free by [`Shadow::nothing_new_with`].
     copied: Box<[AtomicU64]>,
+    /// (`VICTORY_MERGE_ONCE=1`) Pages merged under shader writes only in
+    /// part ([`Shadow::merge_under_writes`]): by page, the asking the merge
+    /// looked at and the title bytes `[lo, hi)` it merged. `copied` is by
+    /// whole pages and cannot say so. (From nebb31/ProjectNeptuneVI 5e02aed.)
+    merged_parts: Mutex<std::collections::HashMap<usize, (u64, usize, usize)>>,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Written under
@@ -4808,6 +4813,61 @@ fn under_wide() -> bool {
     crate::toggled!("VICTORY_UNDER_WIDE")
 }
 
+/// Whether a page merged under shader writes only in part is merged again
+/// only when the title wrote it since, or other bytes of it are asked for
+/// (`VICTORY_MERGE_ONCE=1`; off by default). (From nebb31/ProjectNeptuneVI
+/// 5e02aed, where it is Neptune 10f28fd7.)
+///
+/// With flights in the air every submission merges the title's bytes into
+/// the ranges a flight's shaders write ([`Shadow::merge_under_writes`]): a
+/// page that lies all in such a range is noted copied and left alone until
+/// the title writes it again, but one the range covers only in part is never
+/// noted (`copied` is by whole pages), so it was read and compared again at
+/// every submission, written or not. Now its merged bytes are noted with the
+/// asking they were looked at under, and it is left alone while the journal
+/// says it was not written after that asking and the bytes asked for lie in
+/// those merged. In the fork the look went from 13-20 ms a frame of the
+/// submitting thread to 3-6 (their run sp4: 4.7 ms). Here, GTA VI on an RTX
+/// 3050 (diag run of 2026-12-04, 380 frame lines) spent 1.6 ms a frame of the
+/// submitting thread putting the title's bytes under flights' writes, 165
+/// pages compared a frame: the most this can take back.
+///
+/// Off by default as in the fork: what a skipped page would have found is
+/// only what the title wrote since, and the journal says it wrote nothing;
+/// the copy-back's landings put the same bytes in title memory and in the
+/// reference under one lock, so a compare after one finds nothing either.
+fn merge_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MERGE_ONCE"))
+}
+
+/// Of [`merge_once`]: whether title bytes `[lo, hi)` of `page` are in the
+/// copy already: `noted` (the asking a merge of the page looked at, what it
+/// merged) holds them, and `written` (last writes by page, in page order)
+/// shows no write after that asking.
+fn merged_already(noted: Option<(u64, usize, usize)>, written: &[(usize, u64)], page: usize, lo: usize, hi: usize) -> bool {
+    let since = written.binary_search_by_key(&page, |w| w.0).map_or(0, |i| written[i].1);
+    noted.is_some_and(|(at, mlo, mhi)| since <= at && mlo <= lo && hi <= mhi)
+}
+
+/// What a merge of `page`'s bytes `[lo, hi)` under asking `now` leaves noted,
+/// `was` the note before: the two joined if they are of the same asking and
+/// touch, else the new one alone.
+fn merged_note(was: Option<(u64, usize, usize)>, now: u64, lo: usize, hi: usize) -> (u64, usize, usize) {
+    match was {
+        Some((at, mlo, mhi)) if at == now && mlo <= hi && lo <= mhi => (now, mlo.min(lo), mhi.max(hi)),
+        _ => (now, lo, hi),
+    }
+}
+
+/// Since the last frame-rate line: pages [`merge_once`] left alone.
+static MERGED_ONCE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// [`MERGED_ONCE_SKIPPED`], taken.
+pub(crate) fn merge_once_skipped() -> u64 {
+    MERGED_ONCE_SKIPPED.swap(0, Ordering::Relaxed)
+}
+
 /// What shaders wrote goes into title memory from `at` on: `title` is what
 /// was read there, `merged` the same with their bytes put in. Only the
 /// dwords that differ are written. The whole stretch from the first changed
@@ -5492,6 +5552,36 @@ mod stale_tests {
         let sparse = [(0x0f0, 9), (0x0ff, 9), (0x100, 4), (0x103, 9), (0x105, 7), (0x110, 9)];
         assert_eq!(stale_pages_in(base, &copied6, at(0x100), at(0x106), &sparse), [0x102, 0x103, 0x105]);
     }
+
+    #[test]
+    fn a_page_merged_in_part_is_left_alone_until_written_or_asked_beyond() {
+        let page = 0x101;
+        let (lo, hi) = (page * PAGE + 64, page * PAGE + 512);
+        let noted = Some((7, lo, hi));
+        // Never merged: merged again.
+        assert!(!merged_already(None, &[], page, lo, hi));
+        // Not written since the asking the merge looked at, or written at
+        // or before it: left alone.
+        assert!(merged_already(noted, &[], page, lo, hi));
+        assert!(merged_already(noted, &[(page - 1, 9), (page, 7), (page + 1, 9)], page, lo, hi));
+        assert!(merged_already(noted, &[(page, 3)], page, lo + 8, hi - 8));
+        // Written after it: merged again.
+        assert!(!merged_already(noted, &[(page, 8)], page, lo, hi));
+        // Bytes asked for outside those merged: merged again.
+        assert!(!merged_already(noted, &[], page, lo - 4, hi));
+        assert!(!merged_already(noted, &[], page, lo, hi + 4));
+    }
+
+    #[test]
+    fn merges_of_one_asking_that_touch_are_noted_together() {
+        // The same asking, touching: joined.
+        assert_eq!(merged_note(Some((7, 100, 200)), 7, 200, 300), (7, 100, 300));
+        assert_eq!(merged_note(Some((7, 100, 200)), 7, 50, 150), (7, 50, 200));
+        // Apart, or of an older asking: the new merge alone.
+        assert_eq!(merged_note(Some((7, 100, 200)), 7, 300, 400), (7, 300, 400));
+        assert_eq!(merged_note(Some((6, 100, 200)), 7, 150, 300), (7, 150, 300));
+        assert_eq!(merged_note(None, 7, 150, 300), (7, 150, 300));
+    }
 }
 
 /// Copies of windows outside buffers let go since the start, and their
@@ -5984,6 +6074,7 @@ impl Shadow {
             len,
             copy_lock: Mutex::new(()),
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
+            merged_parts: Mutex::default(),
             ranged_seq: AtomicU64::new(0),
             ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
             memo: (0..if range_memo() && len > 4096 { MEMO_SLOTS } else { 0 })
@@ -6787,6 +6878,9 @@ impl Shadow {
         // copy in the PC's memory in the snapshot.
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
+        let once = merge_once();
+        // Whether all of `page` that is in the copy lies in `[a, e)`.
+        let whole = |page: usize, a: usize, e: usize| (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e;
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -6798,10 +6892,27 @@ impl Shadow {
                 note_stale(1);
                 return true;
             };
-            let stale: Vec<usize> = {
+            let mut stale: Vec<usize> = {
                 let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in_atomic(base, &self.copied, a, e, &written)
             };
+            // (`VICTORY_MERGE_ONCE=1`) A page merged before only in part,
+            // these bytes among them, and not found written since that look:
+            // nothing to merge.
+            if once && !stale.is_empty() {
+                let parts = self.merged_parts.lock().unwrap_or_else(|e| e.into_inner());
+                if !parts.is_empty() {
+                    let all = stale.len();
+                    stale.retain(|&page| {
+                        if whole(page, a, e) {
+                            return true;
+                        }
+                        let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                        !merged_already(parts.get(&page).copied(), &written, page, lo, hi)
+                    });
+                    MERGED_ONCE_SKIPPED.fetch_add((all - stale.len()) as u64, Ordering::Relaxed);
+                }
+            }
             if stale.is_empty() {
                 continue;
             }
@@ -6906,6 +7017,20 @@ impl Shadow {
             drop(merging);
             let mut pages_read = 0u64;
             let mut total_bytes = 0u64;
+            // (`VICTORY_MERGE_ONCE`) The pages merged in part, with what was
+            // merged of them.
+            if once {
+                let mut parts = None;
+                for (i, entry) in done.iter().enumerate() {
+                    let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
+                    if !matches!(entry, PageMerge::Merged(..)) || lo >= hi || whole(stale[i], a, e) {
+                        continue;
+                    }
+                    let parts = parts.get_or_insert_with(|| self.merged_parts.lock().unwrap_or_else(|e| e.into_inner()));
+                    let note = merged_note(parts.get(&stale[i]).copied(), now, lo, hi);
+                    parts.insert(stale[i], note);
+                }
+            }
             {
                 let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
                 for (i, entry) in done.iter().enumerate() {
