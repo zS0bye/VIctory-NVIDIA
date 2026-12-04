@@ -426,21 +426,70 @@ fn pools() -> bool {
 }
 
 /// Whether a submitted list is left without a host list until the title
-/// resets it (`VICTORY_LIST_LAZY=1`; off: it gets a new one at once, as
-/// before). Every title list held one at all times, recording or not, each
-/// with two command allocators that keep their largest recording over a
-/// reset. Left without one, the lists the title keeps and does not reset
-/// for a while hold nothing, and the pool ([`IDLE_MOST`]) caps the rest.
+/// resets it (`VICTORY_LIST_LAZY=1`: on; `=0`: off, it gets a new one at
+/// once, as before; unset: on where the PC has under 24 GiB of RAM,
+/// [`crate::residency::small_host_ram`]). Every title list held one at all
+/// times, recording or not, each with two command allocators that keep
+/// their largest recording over a reset. Left without one, the lists the
+/// title keeps and does not reset for a while hold nothing, and the pool
+/// ([`IDLE_MOST`]) caps the rest.
+///
+/// With `VICTORY_THIN=1` the lists submitted are our back lists, and each
+/// of them took a new host list at its submission: 207 a frame in gameplay
+/// on a 16 GB PC with an RTX 3050 (2026-12-04, "new host lists for the
+/// title's lists left open per frame"), held by every back list until its
+/// next recording. That run's process had 21.2 GB private, 17.7 GB of it at
+/// host addresses, and the counters of the process memory line named only
+/// 3.5 GB of that. An empty allocator and list are some 0.8 MB of private
+/// memory and an allocator keeps what it recorded over resets
+/// (`examples/list_memory.rs`). The same change for thin back lists
+/// (longroad 87feabe, `LAZY_BACKS`, with the idle pool at 192) measured
+/// 2.5 GB less private memory and 2.3-2.8 GB less in RAM at the same speed
+/// (RTX 5080, 5950X); on 16 GB PCs a host command list was what ran out
+/// first (`0x8007000E`, issue #1520). The reset takes a list from the idle
+/// pool instead: the same pop, on the thread that records, not the one that
+/// submits. The process memory line counts the host lists alive.
 #[cfg(windows)]
-fn lazy() -> bool {
+pub(crate) fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_LIST_LAZY").is_some_and(|v| v == "1");
+        let asked = std::env::var("VICTORY_LIST_LAZY").ok();
+        let on = lazy_wanted(asked.as_deref(), crate::residency::small_host_ram());
         if on {
-            tracing::info!("submitted lists keep no host list until their reset (VICTORY_LIST_LAZY)");
+            tracing::info!(
+                asked = asked.as_deref().unwrap_or("unset, under 24 GiB of RAM"),
+                "submitted lists keep no host list until their reset (VICTORY_LIST_LAZY; =0: as before)"
+            );
         }
         on
     })
+}
+
+/// [`lazy`]'s decision: `"1"` on, `"0"` off, anything else (or unset) on
+/// only on a PC with little RAM.
+#[cfg(any(windows, test))]
+fn lazy_wanted(asked: Option<&str>, small_ram: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => small_ram,
+    }
+}
+
+/// The most host lists kept idle: [`IDLE_MOST`]'s, or
+/// `VICTORY_LIST_POOL_MOST=<n>` (16 to 4096; longroad 87feabe ran 192 with
+/// lazy lists at the same speed). Each is two command allocators and two
+/// lists of the driver's, with what the allocators recorded last.
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| pool_most(std::env::var("VICTORY_LIST_POOL_MOST").ok().as_deref(), IDLE_MOST.0))
+}
+
+/// [`idle_most`]'s reading of the switch.
+#[cfg(any(windows, test))]
+fn pool_most(asked: Option<&str>, default: usize) -> usize {
+    asked.and_then(|v| v.trim().parse::<usize>().ok()).map_or(default, |n| n.clamp(16, 4096))
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -482,7 +531,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
@@ -493,7 +542,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -4315,6 +4364,30 @@ const _: () = assert!(object::slots(&NEWER_THIN_FUNCTIONS) >= object::console_sl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lazy host lists: an explicit switch decides; unset, the PC's RAM.
+    #[test]
+    fn lazy_lists_follow_the_switch_then_the_ram() {
+        assert!(lazy_wanted(Some("1"), false));
+        assert!(lazy_wanted(Some(" 1 "), false));
+        assert!(!lazy_wanted(Some("0"), true));
+        assert!(lazy_wanted(None, true));
+        assert!(!lazy_wanted(None, false));
+        assert!(lazy_wanted(Some("auto"), true));
+        assert!(!lazy_wanted(Some("auto"), false));
+    }
+
+    /// The idle pool's cap: the default unless a number is given, kept
+    /// between 16 and 4096.
+    #[test]
+    fn idle_pool_cap_is_read_and_clamped() {
+        assert_eq!(pool_most(None, 512), 512);
+        assert_eq!(pool_most(Some("192"), 512), 192);
+        assert_eq!(pool_most(Some(" 256 "), 512), 256);
+        assert_eq!(pool_most(Some("3"), 512), 16);
+        assert_eq!(pool_most(Some("100000"), 512), 4096);
+        assert_eq!(pool_most(Some("lots"), 512), 512);
+    }
 
     /// One call's unordered access barriers fold into one on every
     /// resource after a write, and go when nothing wrote; others stay in

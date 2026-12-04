@@ -16,8 +16,8 @@
 //! Beside them the counters of what the layer holds in its own memory that
 //! need no lock to read (translated shaders, shader containers, the pipeline
 //! library's file, host copies of title memory, texture staging, upload
-//! buffers held by lists, `XMemAlloc` blocks), which only the code that makes
-//! them can say.
+//! buffers held by lists, `XMemAlloc` blocks, host lists alive), which only
+//! the code that makes them can say.
 //!
 //! The line is `process memory:`. What the system counts as private and the
 //! census does not find at console addresses or in our counters is "unnamed"
@@ -258,7 +258,8 @@ fn log() {
          reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
          pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
          containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
-         heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
+         heap blocks {} ({} MB), host lists alive {} (each two command allocators and two lists of the driver's; \
+         VICTORY_LIST_LAZY={}); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
          {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
         mb(private),
@@ -283,6 +284,8 @@ fn log() {
         mb(copies[1]),
         heap[0],
         mb(heap[1]),
+        crate::host::ALIVE[0].load(Relaxed),
+        u8::from(crate::list::lazy()),
         mb(library),
         mb(saved),
         mb(trimmed),
