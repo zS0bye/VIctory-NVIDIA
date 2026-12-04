@@ -1505,6 +1505,77 @@ fn vram_budget_cap() -> Option<u64> {
     })
 }
 
+/// Cards whose system budget is under this get [`small_card_headroom`] taken off it.
+const SMALL_CARD_BUDGET: u64 = 7680 << 20;
+
+/// What a small card's budget is planned under, in bytes, when no `VICTORY_VRAM_BUDGET_MB` is
+/// given (`VICTORY_SMALL_CARD_HEADROOM_MB`, 512 by default, 0 turns it off, at most 2048).
+///
+/// The planners (the texture queue's line, the card copies of title buffers, the room kept for
+/// render targets) weigh DXGI's use against the budget, but DLSS, the driver and the swap chain
+/// take card memory after them that none of them counts: 419-436 MB "unaccounted" on an RTX 4050
+/// Laptop 6 GB (budget 5,116 MB), whose use then sat at 5,264-5,296 MB, over the budget for the
+/// rest of the run, and Windows moved card memory into the PC's on its own (the shared use went
+/// from 1.1 to 4.9 GB in ten seconds, frames to 12 a second). An RTX 3050 8 GB at its budget
+/// line had MMU faults and a silent hang (darner #145). (Ported from darner's
+/// `DARNER_SMALL_CARD_HEADROOM_MB`, same default and the same 7.5 GB limit.)
+///
+/// It moves every line derived from [`Host::video_memory`]'s budget, not one planner: the texture
+/// queue's line (`resource::room_line`, 90 % of 6,630 MB rather than of 7,142 MB on an RTX 3050
+/// 8 GB), the card copies of title buffers (`resource::card_copy_fits`), the card windows'
+/// share (`shadow::window_card_percent`; `default_window_card_mb` is 0 on either side of the
+/// change for an 8 GB card), the texture floor (a quarter of the budget) and the F3 panel's budget
+/// figure, which then shows the planned budget. `VICTORY_CARD_ROOM_FOR_TARGETS_MB`'s default stays
+/// 2,560 MB, as for every budget up to 8 GiB.
+fn small_card_headroom() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_CARD_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+            .min(2048)
+    }) << 20
+}
+
+/// The budget planned with for a system budget of `system` bytes: `cap` when given (the
+/// player's limit, as before); else, on a card under [`SMALL_CARD_BUDGET`], `system` less
+/// `headroom`, never under 2 GiB nor over `system`; else `system`.
+fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
+    if let Some(cap) = cap {
+        return system.min(cap);
+    }
+    if system == 0 || system >= SMALL_CARD_BUDGET || headroom == 0 {
+        return system;
+    }
+    system.saturating_sub(headroom).max(2048 << 20).min(system)
+}
+
+#[cfg(test)]
+mod planned_budget_tests {
+    use super::planned_budget;
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn small_cards_plan_under_their_budget_others_as_before() {
+        // RTX 4050 Laptop 6 GB: 5,116 MB less 512.
+        assert_eq!(planned_budget(5116 * MB, None, 512 * MB), 4604 * MB);
+        // RTX 3050 8 GB: 7,142 MB less 512.
+        assert_eq!(planned_budget(7142 * MB, None, 512 * MB), 6630 * MB);
+        // An explicit limit decides, as before.
+        assert_eq!(planned_budget(5116 * MB, Some(4096 * MB), 512 * MB), 4096 * MB);
+        assert_eq!(planned_budget(5116 * MB, Some(8192 * MB), 512 * MB), 5116 * MB);
+        // A 12 GB card and an unknown budget: unchanged.
+        assert_eq!(planned_budget(11_000 * MB, None, 512 * MB), 11_000 * MB);
+        assert_eq!(planned_budget(7680 * MB, None, 512 * MB), 7680 * MB);
+        assert_eq!(planned_budget(0, None, 512 * MB), 0);
+        // Off, and never under 2 GiB.
+        assert_eq!(planned_budget(5116 * MB, None, 0), 5116 * MB);
+        assert_eq!(planned_budget(2300 * MB, None, 512 * MB), 2048 * MB);
+        assert_eq!(planned_budget(1500 * MB, None, 512 * MB), 1500 * MB);
+    }
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -17904,8 +17975,19 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget; without it, a
+        // small card is planned under its budget, [`small_card_headroom`])
+        let budget = planned_budget(own.Budget, vram_budget_cap(), small_card_headroom());
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if budget < own.Budget && vram_budget_cap().is_none() {
+            SAID.call_once(|| {
+                tracing::info!(
+                    system_mb = own.Budget >> 20,
+                    planned_mb = budget >> 20,
+                    "small card: planned under the system's budget (VICTORY_SMALL_CARD_HEADROOM_MB=0 turns it off)"
+                );
+            });
+        }
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
