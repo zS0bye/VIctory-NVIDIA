@@ -1782,7 +1782,45 @@ pub(crate) fn want_level(this: This, first: u32) {
 /// does this.
 #[cfg(windows)]
 pub(crate) fn small_when_full() -> bool {
-    crate::toggled!("VICTORY_SMALL_WHEN_FULL") && held_only()
+    small_allowed(crate::toggled!("VICTORY_SMALL_WHEN_FULL"), held_only(), crate::tiles::wanted() && small_with_tiles())
+}
+
+/// Whether textures are made small for want of room ([`small_when_full`])
+/// with levels on demand (`crate::tiles`) too (`VICTORY_SMALL_WITH_TILES=1`;
+/// off: as before, never).
+///
+/// Why: levels on demand turn [`held_only`] off, and with it every small
+/// copy. On cards whose budget is at most 8 GiB, where levels on demand are
+/// on by themselves, a texture that needs a host copy while the card is past
+/// its line then waits, its slots showing the neutral texture: the grey skin
+/// of faces and bodies. A 4-minute run on an RTX 3050 (Series S, budget
+/// 6,666 MB, the queue at "no room, new textures wait" with 5,212 MB against
+/// a line of 5,333) counted 565,401 refusals as "switch off" and not one
+/// small copy, with up to 46,585 slots held back for room in a 5-second
+/// line; nothing else that turned slots neutral came near (31,130 moved
+/// slots shown neutral until their upload, about a frame each; 180 slots
+/// whose memory was not mapped). A small copy is a plain texture of the
+/// levels from [`small_base`] on (256 KiB of console layout at most): not
+/// reserved, as a reserved one has every level and takes its tiles from the
+/// room the card lacks; it grows ([`grow_small`]) into a copy made level by
+/// level as before.
+#[cfg(windows)]
+fn small_with_tiles() -> bool {
+    crate::asked_for!("VICTORY_SMALL_WITH_TILES")
+}
+
+/// [`small_when_full`] from its parts: the switch, [`held_only`], and
+/// levels on demand with [`small_with_tiles`].
+#[cfg(windows)]
+fn small_allowed(switch: bool, held_only: bool, tiles_small: bool) -> bool {
+    switch && (held_only || tiles_small)
+}
+
+/// Whether a texture made small from level `small` (0: not small) may be
+/// made level by level (`crate::tiles`): only one that is not small.
+#[cfg(windows)]
+fn small_tiled_ok(small: u32) -> bool {
+    small == 0
 }
 
 /// The most bytes of the console layout a host copy made for want of room
@@ -2405,7 +2443,12 @@ fn hosted_with(
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // A texture made small for want of room ([`make_small`], with levels
+        // on demand only under [`small_with_tiles`]) is a plain copy of its
+        // small levels: a reserved one has every level, and its tiles come
+        // from the card's room it has none of.
+        let small = r.host.small.load(Relaxed);
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && small_tiled_ok(small) {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -2440,7 +2483,11 @@ fn hosted_with(
             }
             // Made small for want of room ([`make_small`]): from that level
             // on (a level the host can have as level 0, as `base` is).
-            base = base.max(r.host.small.load(Relaxed));
+            base = base.max(small);
+        } else if shape_fits && r.host.placed.load(Relaxed) && !is_aliased(this) {
+            // Levels on demand ([`held_only`] off): from the small level on
+            // only when made small ([`small_with_tiles`]); else 0, as before.
+            base = small;
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
         let created = match texture {
@@ -6381,6 +6428,29 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// Levels on demand turned small copies off with [`held_only`]: with
+    /// `VICTORY_SMALL_WITH_TILES=1` they are made there too, never with the
+    /// switch `VICTORY_SMALL_WHEN_FULL=0`.
+    #[cfg(windows)]
+    #[test]
+    fn small_copies_are_made_with_levels_on_demand_when_asked() {
+        assert!(small_allowed(true, true, false));
+        assert!(!small_allowed(true, false, false), "levels on demand, not asked: as before");
+        assert!(small_allowed(true, false, true));
+        assert!(!small_allowed(false, true, true));
+        assert!(!small_allowed(false, false, true));
+    }
+
+    /// A texture made small is a plain copy of its small levels, never a
+    /// reserved one made level by level.
+    #[cfg(windows)]
+    #[test]
+    fn a_small_copy_is_not_made_level_by_level() {
+        assert!(small_tiled_ok(0));
+        assert!(!small_tiled_ok(1));
+        assert!(!small_tiled_ok(5));
+    }
 
     #[test]
     fn unregistering_page_pools_reclaims_their_records() {
