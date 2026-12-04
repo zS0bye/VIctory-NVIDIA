@@ -282,6 +282,12 @@ pub(crate) struct HostHeap {
     spanned: Slots,
     /// Last remap processed by this heap. The lock also serializes its passes.
     remap_cursor: Mutex<u64>,
+    /// Whether this heap has its list in [`PAGE_WRITTEN`] (from its first
+    /// placed texture on, with [`page_writes_per_heap`]; taken out when the
+    /// heap goes).
+    page_writes_kept: std::sync::atomic::AtomicBool,
+    /// This heap's [`BAKE_PAGE_WRITTEN`], with [`page_writes_per_heap`].
+    bake_page_written: Mutex<Vec<(u64, u64)>>,
     /// Hardware ray tracing (`VICTORY_HW_RT=1`): the title's slots holding a
     /// ray-tracing structure's view, by the console structure's address, so
     /// [`HostHeap::refresh_tlas`] points them at the host structure when it
@@ -1017,16 +1023,67 @@ impl Spans {
 /// has them mapped; `crate::watch::title_memory_written`), since a texture
 /// pass last took the ranges ([`page_written`]). Kept apart from
 /// [`REMAPPED`] so that what such writes do is counted by itself.
-static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+///
+/// By list: [`SHARED_PAGE_WRITES`] is the one list every view heap's pass
+/// takes from (the default), and with [`page_writes_per_heap`] each view
+/// heap that holds placed textures has its own, by its `id`.
+static PAGE_WRITTEN: Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64)>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+/// The key of the one list of [`PAGE_WRITTEN`] all heaps share (heap ids
+/// start at 1, [`NEXT_ID`]).
+const SHARED_PAGE_WRITES: u64 = 0;
 /// Physical-page writes retained specifically for one-shot decoration/ped
 /// texture bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default): normal
 /// frames stay free of queue flooding while every bake still sees freshly
 /// DirectStorage-streamed texture bytes immediately instead of waiting on
-/// `RECHECK_FRAMES`.
+/// `RECHECK_FRAMES`. With [`page_writes_per_heap`] each heap keeps its own
+/// (`HostHeap::bake_page_written`).
 static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// Since the start: such ranges kept for a pass; ranges dropped because no
-/// pass took them; slots of placed textures that held bytes of them when a
+/// Whether physical-page writes are kept in a list per view heap
+/// (`VICTORY_PAGE_WRITES_PER_HEAP=1`; off by default).
+///
+/// With one list the first view heap whose texture pass ran took every
+/// range ([`HostHeap::texture_slots_page_written`]), so when the title binds
+/// more than one view heap the placed textures of the others kept the bytes
+/// from before: textures picked by index showed the grey stand-in, or old
+/// bytes, until something else made them due. The remapped ranges already
+/// have a cursor per heap ([`RemapQueue`]); this gives the page writes the
+/// same: a list per view heap that holds placed textures (made at its first
+/// placed texture, taken out when the heap goes), a bake list per heap, and
+/// a full list made fewer ([`compact`]: neighbours joined, every changed
+/// byte still covered) instead of cleared, at [`PAGE_WRITES_PER_HEAP_MOST`]
+/// rather than `1 << 15`. Ported from Kal0s-design's mandy c4e286fdf and
+/// 2ab0b4b9d, after TaynanGT's fix in TaynanGT/Vice-Tay (bc44a9f, af7a9ed).
+///
+/// shortcut: opt-in, not measured on this tree yet. On an RTX 3050 /
+/// Series S run of GTA VI (2026-12) 191 placed textures waited for their
+/// memory and 3.5M of 7.6M remapped ranges were evicted from history, and
+/// raising `REMAP_LIMIT` alone to `1 << 18` made it worse (20k slots due at
+/// once); each heap taking every write makes more slots due as well, so it
+/// is a switch to compare against, not a new default.
+fn page_writes_per_heap() -> bool {
+    #[cfg(test)]
+    if PAGE_WRITES_PER_HEAP_IN_TEST.get() {
+        return true;
+    }
+    crate::asked_for!("VICTORY_PAGE_WRITES_PER_HEAP")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`page_writes_per_heap`] for the test on this thread (the switch is
+    /// read once for the process).
+    static PAGE_WRITES_PER_HEAP_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Ranges a per-heap list keeps until its pass takes them
+/// ([`page_writes_per_heap`]; as many as mandy's remapped list keeps).
+const PAGE_WRITES_PER_HEAP_MOST: usize = 1 << 18;
+
+/// Since the start: such ranges kept for a pass; ranges in a full list
+/// (dropped with the one shared list; made fewer with
+/// [`page_writes_per_heap`], none lost); slots of placed textures that held bytes of them when a
 /// pass took them; of those, the slots whose texture had been uploaded
 /// before the write (out of the queue, or in it after an upload): they are
 /// the ones that kept the bytes from before, and the ones made due when
@@ -1048,25 +1105,43 @@ pub(crate) fn page_written(at: usize, len: usize) {
     // The hooked view heap's slots there changed with no hooked write.
     crate::heap_hooks::changed(at, len);
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
+    /// Ranges the shared list keeps until a pass takes them.
     const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let per_heap = page_writes_per_heap();
+    let mut lists = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     PAGE_WRITES[0].fetch_add(1, Relaxed);
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
+    if !per_heap {
+        let ranges = lists.entry(SHARED_PAGE_WRITES).or_default();
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            return;
+        }
+        if ranges.len() >= MOST {
+            PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
         return;
     }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+    for (_, ranges) in lists.range_mut(SHARED_PAGE_WRITES + 1..) {
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= PAGE_WRITES_PER_HEAP_MOST {
+            PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
+            compact(ranges, PAGE_WRITES_PER_HEAP_MOST);
+        }
+        ranges.push((start, end));
     }
-    ranges.push((start, end));
 }
 
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
@@ -1317,6 +1392,46 @@ fn record_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
         STALE[1].fetch_add(1, Relaxed);
         if ranges.record(start, end, REMAP_LIMIT) {
             STALE[2].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// A full list of changed ranges made room in, keeping every change: those
+/// that touch or overlap made one, then, while more than half of `most` are
+/// left, each two neighbours one range over both (a pass looks at a little
+/// more memory than changed). Clearing the list instead let a texture
+/// uploaded already keep old bytes after its memory changed. From mandy
+/// (Kal0s-design), used with [`page_writes_per_heap`].
+fn compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
+    join(ranges);
+    while ranges.len() > most / 2 && ranges.len() > 1 {
+        let wide: Vec<(u64, u64)> = ranges.chunks(2).map(|pair| (pair[0].0, pair[pair.len() - 1].1)).collect();
+        *ranges = wide;
+    }
+}
+
+/// Ranges kept for the next one-shot bake.
+const BAKE_MOST: usize = 1 << 14;
+
+/// Keeps `ranges` for the next one-shot bake, at most [`BAKE_MOST`] of them.
+/// DirectStorage can finish many batches between two bakes: with
+/// `compacted` ([`page_writes_per_heap`]) past the limit the ranges are made
+/// fewer ([`compact`]: neighbours joined, a bake looks at a little more
+/// memory than changed); without it the lowest are dropped, as before, which
+/// leaves textures written in the dropped ranges with their old bytes
+/// through the bake. From mandy 2ab0b4b9d, after TaynanGT's fix in
+/// TaynanGT/Vice-Tay (af7a9ed).
+fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: Vec<(u64, u64)>, compacted: bool) {
+    kept.extend(ranges);
+    if kept.len() > 256 {
+        join(kept);
+        if kept.len() > BAKE_MOST {
+            if compacted {
+                compact(kept, 2 * BAKE_MOST);
+            } else {
+                let drop_n = kept.len() - BAKE_MOST;
+                kept.drain(..drop_n);
+            }
         }
     }
 }
@@ -3305,6 +3420,14 @@ fn dynamic_slots(count: u32, null: u32, requested: Option<u32>) -> u32 {
     extra
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if *self.page_writes_kept.get_mut() {
+            PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         Self::new_with(sampler, count, None, dynamic_slots_override())
@@ -3473,6 +3596,8 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            page_writes_kept: std::sync::atomic::AtomicBool::new(false),
+            bake_page_written: Mutex::default(),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_slots: Mutex::default(),
         };
@@ -3834,7 +3959,13 @@ impl HostHeap {
         } else {
             self.queue(super::queue_site::OTHER).writes
         };
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let per_heap = page_writes_per_heap();
+        let written = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&if per_heap { self.id } else { SHARED_PAGE_WRITES })
+            .is_some_and(|ranges| !ranges.is_empty());
+        let baked = !self.bake_writes().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         // This heap's cursor, then the history under one lock in that order
         // (`refresh_remapped` does the same): a range another heap took is
         // still news here.
@@ -3843,7 +3974,7 @@ impl HostHeap {
             let history = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
             history.latest != cursor
         };
-        (writes, remapped || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        (writes, remapped || written || baked)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -4017,32 +4148,36 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let per_heap = page_writes_per_heap();
+        let ranges = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&if per_heap { self.id } else { SHARED_PAGE_WRITES })
+            .map(std::mem::take)
+            .unwrap_or_default();
         if ranges.is_empty() {
             return 0;
         }
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            kept.extend(ranges);
-            if kept.len() > 256 {
-                join(&mut kept);
-                const MOST: usize = 1 << 14;
-                if kept.len() > MOST {
-                    let drop_n = kept.len() - MOST;
-                    kept.drain(..drop_n);
-                }
-            }
+            retain_bake_writes(&mut self.bake_writes().lock().unwrap_or_else(|e| e.into_inner()), ranges, per_heap);
         }
         made_due
+    }
+
+    /// Where this heap keeps the physical-page writes for its next one-shot
+    /// bake: its own list with [`page_writes_per_heap`], else the one all
+    /// heaps share.
+    fn bake_writes(&self) -> &Mutex<Vec<(u64, u64)>> {
+        if page_writes_per_heap() { &self.bake_page_written } else { &BAKE_PAGE_WRITTEN }
     }
 
     /// Wakes uploaded placed-texture slots touched by recent physical-page
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
-        let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *self.bake_writes().lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
         }
@@ -5158,6 +5293,9 @@ impl HostHeap {
             });
             match span {
                 Some((start, end, first, held)) => {
+                    if page_writes_per_heap() && !self.page_writes_kept.swap(true, Relaxed) {
+                        PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).entry(self.id).or_default();
+                    }
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
@@ -9400,6 +9538,107 @@ void main() {
         assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
         assert_eq!(slots(61), []);
         assert_eq!(slots(62), [1]);
+    }
+
+    /// With `VICTORY_PAGE_WRITES_PER_HEAP=1` a write behind the guards' back
+    /// reaches every view heap's texture pass, and every heap's bake: the
+    /// title binds more than one, and with the one shared list the first
+    /// heap's pass took the ranges for all of them. From mandy c4e286fdf,
+    /// after TaynanGT's fix in TaynanGT/Vice-Tay (bc44a9f).
+    #[test]
+    fn a_page_write_reaches_each_view_heap_when_asked() {
+        PAGE_WRITES_PER_HEAP_IN_TEST.set(true);
+        // 64x64 BC7, one mip, uploaded, at an address no test and no title uses.
+        let uploaded = |slot: u32, at: u64| -> Option<HostHeap> {
+            let heap = HostHeap::new(false, 8)?;
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+            assert!(heap.note_buffer(slot, Some(&view), false).is_empty());
+            let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+            assert_eq!(queued, slot);
+            heap.texture_slot_done(slot, write, None);
+            Some(heap)
+        };
+        let at = 0x7fee_0000_0000u64;
+        let (Some(first), Some(second)) = (uploaded(1, at), uploaded(3, at)) else {
+            PAGE_WRITES_PER_HEAP_IN_TEST.set(false);
+            return; // no host GPU
+        };
+        page_written(at as usize, 0x1000);
+        for heap in [&first, &second] {
+            assert!(heap.texture_news().1, "heap {}: the write is news", heap.id);
+            heap.texture_slots_page_written(50);
+        }
+        for (heap, slot) in [(&first, 1), (&second, 3)] {
+            if crate::watch::page_writes() & 2 == 0 {
+                // Counted only: the bake before a one-shot draw makes it due.
+                assert_eq!(heap.texture_slots_bake_written(51), 1, "slot {slot}'s bake");
+            }
+            let due: Vec<u32> = heap.texture_slots_due(52, 8).0.into_iter().map(|d| d.0).collect();
+            assert_eq!(due, [slot]);
+        }
+        let id = first.id;
+        drop(first);
+        assert!(!PAGE_WRITTEN.lock().unwrap().contains_key(&id), "a heap's list goes with it");
+        PAGE_WRITES_PER_HEAP_IN_TEST.set(false);
+    }
+
+    /// A full change list made fewer keeps every change, and ends.
+    #[test]
+    fn a_full_change_list_keeps_every_change() {
+        let mut ranges: Vec<(u64, u64)> = (0..10u64).map(|i| (i * 10, i * 10 + 1)).collect();
+        compact(&mut ranges, 8);
+        assert!(ranges.len() <= 4, "{ranges:?}");
+        for i in 0..10u64 {
+            assert!(ranges.iter().any(|r| r.0 <= i * 10 && i * 10 < r.1), "change {i} lost");
+        }
+        let mut touching = vec![(0, 5), (5, 9), (20, 30)];
+        compact(&mut touching, 4);
+        assert_eq!(touching, [(0, 9), (20, 30)]);
+        // A cap too small to halve to: one range over everything, no loop
+        // without end.
+        let mut two = vec![(0, 1), (8, 9)];
+        compact(&mut two, 1);
+        assert_eq!(two, [(0, 9)]);
+    }
+
+    /// DirectStorage can finish many batches between two one-shot bakes:
+    /// compacted, the kept ranges are made fewer past the limit, not
+    /// dropped, so every byte written is still in one of them for the
+    /// bake; without it the lowest are dropped, as before. From mandy
+    /// 2ab0b4b9d, after TaynanGT's fix in TaynanGT/Vice-Tay (af7a9ed).
+    #[test]
+    fn bake_writes_keep_every_change_across_batches_when_compacted() {
+        for compacted in [true, false] {
+            let mut kept = Vec::new();
+            let mut changes = Vec::new();
+            for batch in 0..3u64 {
+                let ranges: Vec<(u64, u64)> = (0..BAKE_MOST as u64 * 2)
+                    .map(|i| {
+                        let start = (3 * i + batch) * 8;
+                        (start, start + 2)
+                    })
+                    .collect();
+                changes.extend_from_slice(&ranges);
+                retain_bake_writes(&mut kept, ranges, compacted);
+                assert!(kept.len() <= BAKE_MOST, "batch {batch}: {} kept", kept.len());
+                // (Joined, so sorted and apart: the one that may cover a
+                // change is the last that starts at or before it.)
+                let lost = changes
+                    .iter()
+                    .filter(|&&(s, e)| {
+                        let at = kept.partition_point(|&(ks, _)| ks <= s);
+                        at == 0 || e > kept[at - 1].1
+                    })
+                    .count();
+                if compacted {
+                    assert_eq!(lost, 0, "batch {batch}: changed ranges no kept range covers");
+                } else {
+                    assert_ne!(lost, 0, "batch {batch}: dropped, as before");
+                }
+            }
+        }
     }
 
     #[test]
