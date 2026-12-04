@@ -769,6 +769,38 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     shown_elsewhere_in([(start, end)])
 }
 
+/// The 64 KiB pages at other addresses that show a page of `[start, end)`,
+/// however many views show it (unlike [`shown_elsewhere`], which leaves out
+/// pages shown more than `crate::watch::MANY_VIEWS` times); `None` if they are
+/// more than `most`. (From ProjectLeonida/mandy 1d22590b9.)
+pub(crate) fn shown_anywhere_else(start: usize, end: usize, most: usize) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    if start >= end || PAGES_TWICE.load(Ordering::Acquire) == 0 {
+        return Some(out);
+    }
+    let v = views();
+    if v.pages_twice == 0 {
+        return Some(out);
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.len() < 2 {
+                continue;
+            }
+            if out.len() + shown.len() - 1 > most {
+                return None;
+            }
+            out.extend(shown.iter().copied().filter(|&at| at != page));
+        }
+    }
+    Some(out)
+}
+
 /// Resolves all of a landing job's spans under one view-table read lock.
 pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>) -> Vec<(usize, Vec<usize>)> {
     if PAGES_TWICE.load(Ordering::Acquire) == 0 {
