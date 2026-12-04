@@ -740,8 +740,10 @@ fn window_card_most() -> u64 {
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
-/// bytes: none when it is not known or below 6.5 GiB; 14% of it, at most
-/// 1024 MiB, from there on. It was 9% from 8 GiB on, which an 8 GB card never
+/// bytes: none when it is not known or below 6 GiB; 14% of it, at most
+/// 1024 MiB, from there on. (The line was 6.5 GiB; the small-card headroom,
+/// `VICTORY_SMALL_CARD_HEADROOM_MB`, plans an RTX 3050's 7,142 MB as 6,630,
+/// which would have put it under the line and given it no windows again.) It was 9% from 8 GiB on, which an 8 GB card never
 /// reaches: an RTX 3050 8 GB reports a budget of 7,142 MB, so it got none and
 /// every window stayed in the PC's memory. At 1024 there, Series S with DLSS
 /// Performance on a 16 GB PC went from 11.1 to 13.9 fps median in the world
@@ -762,7 +764,7 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
         Some(mb) if mb >= 20 * 1024 => 5120,
         Some(mb) if mb > 12 * 1024 => 2560,
-        Some(mb) if mb >= 6 * 1024 + 512 => (mb * 14 / 100).min(1024),
+        Some(mb) if mb >= 6 * 1024 => (mb * 14 / 100).min(1024),
         _ => 0,
     }
 }
@@ -10754,7 +10756,10 @@ mod window_tests {
     fn window_room_follows_the_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
-        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(5 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 860);
+        // An RTX 3050's budget less the small-card headroom.
+        assert_eq!(super::default_window_card_mb(Some(6630 << 20)), 928);
         // 8 GB cards, whose budget is below 8 GiB (an RTX 3050's: 7,142 MB).
         assert_eq!(super::default_window_card_mb(Some(7142 << 20)), 999);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 1024);
