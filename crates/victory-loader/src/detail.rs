@@ -32,6 +32,21 @@
 //! pop come nearer. `smallCullThreshold` (1.0 as shipped) culls small objects
 //! sooner the higher it is. `vehicleLodBias` (0.0) picks lower vehicle models
 //! the higher it is.
+//!
+//! The shadow, volumetric, tree, foliage, tessellation and world-distance
+//! switches below come from lobomfz/VIctory-xmem 95966c7 (places checked on
+//! their own in ToLIManl/VIctory-Hydra's `engine.rs`): `VICTORY_LOW_SHADOWS`,
+//! `VICTORY_SHADOW_CASCADES`, `VICTORY_SHADOW_DIST`, `VICTORY_GRASS_SHADOWS`,
+//! `VICTORY_SHADOW_EXTRAS`, `VICTORY_LOW_VOLUMETRIC`,
+//! `VICTORY_VOLUMETRIC_QUALITY`, `VICTORY_TREE_TESS`, `VICTORY_TREE_QUALITY`,
+//! `VICTORY_FOLIAGE_TIER`, `VICTORY_TESS_LOW`, `VICTORY_ITER_TIER`,
+//! `VICTORY_WORLD_DIST_SCALE`. xmem keeps the title's bytes of each place in
+//! its source; here only their hashes are, and the change is made over the
+//! bytes read from the image once their hash is the expected one ([`Edit`]):
+//! what the tree holds is the values written, never what they replace. Each
+//! place's hash was taken from game_scarlett_master.exe 1.0.2.1 and matched
+//! xmem's bytes at all 16 (2026-12-04). No fork measured these one by one;
+//! xmem's `low` and `potato` presets use them for 8 to 12 GB cards.
 
 /// The global the engine reads the world LOD scale from; written at
 /// [`LOD_SCALE`], then turned into a distance (`clamp(s, 0, 1) * 950 + 50`
@@ -81,6 +96,298 @@ pub const VEHICLE_LOD_BIAS: Site = Site {
     len: 13,
     hash: "1e2d98e1dfae6dbd60a9855c513e995ce4f72d756ae5d824c4dc31b744996a8c",
 };
+
+/// +0x1ce8bb0: `GetShadowMapResolution`: `mov esi, 1024`, then the tier's entry of `[1536, 1280, 2048, 4096]` when the tier (`edx`) is at most 3.
+pub const SHADOW_RES: Site = Site {
+    at: 0x1ce8bb0,
+    what: "shadow map resolution",
+    len: 35,
+    hash: "1b62f7f95aa09a7b003f6db7b2a06fa8048a1f755febd67ee5574f24d39ae3b9",
+};
+
+/// +0x5705b63: `mov dword [rip+d], 4`: the active shadow cascades.
+pub const SHADOW_CASCADE_COUNT: Site = Site {
+    at: 0x5705b63,
+    what: "shadow cascade count",
+    len: 10,
+    hash: "cf9a3be4f2a53c6b1a474bed4c276e1ca300b1b181576efc6c941c291de18c0d",
+};
+
+/// +0x5ad09fd: `vmovss xmm0, [rsi+0x1c4]`: the extended shadow distance.
+pub const SHADOW_DIST_EXT: Site = Site {
+    at: 0x5ad09fd,
+    what: "extended shadow distance",
+    len: 8,
+    hash: "a67e77be851ac9f933391f899f33c8b9edeea1c727e3cfe5d45b6e1de35acbf3",
+};
+
+/// +0x5ad0a66: `vmovss xmm0, [rsi+0xbc]`: the four cascades' distance scale.
+pub const SHADOW_DIST_CASCADES: Site = Site {
+    at: 0x5ad0a66,
+    what: "4-cascade shadow distance",
+    len: 8,
+    hash: "3302b86c402c9e5708346b0c9a257fb29925d493ccc218702034cbba350abeed",
+};
+
+/// +0x22436f4: `mov ecx, [rsi+0x154]` (`shadowGrassShadows`) ; `call`.
+pub const SHADOW_GRASS_CALL: Site = Site {
+    at: 0x22436f4,
+    what: "grass shadows quality",
+    len: 11,
+    hash: "6de2e987e88f7c27161ef972fe6dda3e47b8cba6991013d79665472bdf4cefd1",
+};
+
+/// +0x5ad0a73: `mov cl, [rsi+0x150]` ; `call` ; store ; `xor r9d, r9d` ; `mov al, [rsi+0x159]` ; store: alpha-tinted and particle shadows.
+pub const SHADOW_ALPHA_PARTICLE: Site = Site {
+    at: 0x5ad0a73,
+    what: "alpha-tinted and particle shadows",
+    len: 32,
+    hash: "084914139665bf34d3e52ba7403169d5c553ded5c8a33ba9e8e47de445e7950a",
+};
+
+/// +0x1c9bea0: The volumetric and reflection map's size setter: 256 px and 8 levels from a `setg al` at +16, 128 px and 7 without it.
+pub const VOLUMETRIC_RES: Site = Site {
+    at: 0x1c9bea0,
+    what: "volumetric and reflection map resolution",
+    len: 46,
+    hash: "58e483c6b343a77c0c1d6351442259ed1d1c5521a66e25b29cf8d2e8652fe9ba",
+};
+
+/// +0x22436c7: `mov ecx, [rsi+0x194]` (`volumetricsRaymarchQuality`) ; `vzeroupper` ; `call`.
+pub const VOL_RAYMARCH_CALL: Site = Site {
+    at: 0x22436c7,
+    what: "volumetrics raymarch quality",
+    len: 14,
+    hash: "ec61f875144cf61f7e8e8a96169c0aff3c3cbec4d8829dea2ddd2b948b7d3d7e",
+};
+
+/// +0x22436d5: `mov ecx, [rsi+0x190]` (`volumetricsLightingQuality`) ; `call`.
+pub const VOL_LIGHT_CALL: Site = Site {
+    at: 0x22436d5,
+    what: "volumetrics lighting quality",
+    len: 11,
+    hash: "6edc7e49f95c164c07cfc19e45f1cd7a926ed4553c4509a1bf53b679fc318658",
+};
+
+/// +0x22436e9: `mov cl, [rsi+0x17c]` (`treeTessellationEnabled`) ; `call`.
+pub const TREE_TESS_CALL: Site = Site {
+    at: 0x22436e9,
+    what: "tree tessellation",
+    len: 11,
+    hash: "2fe7a5c0d99dda04d8b3358887cffbae0ec66191eadd04522b7f6c621b5ea3d0",
+};
+
+/// +0x22436ff: `mov ecx, [rsi+0x178]` (`treeQuality`) ; `call`.
+pub const TREE_QUAL_1_CALL: Site = Site {
+    at: 0x22436ff,
+    what: "tree quality (first)",
+    len: 11,
+    hash: "20556962e8b77d89f2539c0ec87dae45c2a2c283a51caca5398e0d006833100c",
+};
+
+/// +0x224370a: `mov ecx, [rsi+0x180]` (foliage distance tier) ; `call`.
+pub const FOLIAGE_LOD_TIER: Site = Site {
+    at: 0x224370a,
+    what: "foliage distance tier",
+    len: 11,
+    hash: "a710c9d419a57e6bc1c84382549e5c8a11f8e32745ec217b74268b5d6b9ba115",
+};
+
+/// +0x2243715: `mov ecx, [rsi+0x178]` (`treeQuality`) ; `call`.
+pub const TREE_QUAL_2_CALL: Site = Site {
+    at: 0x2243715,
+    what: "tree quality (second)",
+    len: 11,
+    hash: "2dd8bf8c32cd1440beb1b16ea8adeecab66b14c86c4831f4628df3b36183a018",
+};
+
+/// +0x2243738: `mov ecx, [rsi+0x80]` (`tessellation`) ; `mov edx, [rsi+0xb8]` (`deepsurfaceQuality`) ; `call`.
+pub const TESS_DEEPSURF_CALL: Site = Site {
+    at: 0x2243738,
+    what: "tessellation and deep-surface quality",
+    len: 17,
+    hash: "42fb4117e857e92d5327612897de8787d1f9a7494ad0b5f80b6f6440121da065",
+};
+
+/// +0x2243767: `mov ecx, [rsi+0x60]` ; `mov edx, [rsi+0xd0]` ; `call`: the iteration-count tier (100 to 120 iterations; 40 at tier 0).
+pub const SUBSYSTEM_ITER_TIER: Site = Site {
+    at: 0x2243767,
+    what: "iteration-count tier",
+    len: 14,
+    hash: "b557672c29f5a3f56503c5ebf98f0f4405a810e97e3b5cce971dc9109d6df90c",
+};
+
+/// +0x4fd06cb: The three squared world LOD distances (LOD0 to LOD2) from the table at [`WORLD_LOD_TABLE`], each times `xmm0`, stored at `[rdi]`.
+pub const WORLD_LOD_DIST_SCALE: Site = Site {
+    at: 0x4fd06cb,
+    what: "world LOD distance scale",
+    len: 65,
+    hash: "478927939230de048b43a462c49555bb5711b6b545be30743dc882a1e6353d8b",
+};
+
+/// The world LOD distances [`WORLD_LOD_DIST_SCALE`] reads (three `f32`).
+pub const WORLD_LOD_TABLE: usize = 0x7453e24;
+
+/// Every place, for the tests.
+#[cfg(test)]
+const ALL: [Site; 19] = [
+    LOD_SCALE, SMALL_CULL, VEHICLE_LOD_BIAS, SHADOW_RES, SHADOW_CASCADE_COUNT, SHADOW_DIST_EXT,
+    SHADOW_DIST_CASCADES, SHADOW_GRASS_CALL, SHADOW_ALPHA_PARTICLE, VOLUMETRIC_RES, VOL_RAYMARCH_CALL,
+    VOL_LIGHT_CALL, TREE_TESS_CALL, TREE_QUAL_1_CALL, FOLIAGE_LOD_TIER, TREE_QUAL_2_CALL,
+    TESS_DEEPSURF_CALL, SUBSYSTEM_ITER_TIER, WORLD_LOD_DIST_SCALE,
+];
+
+/// A change to a place: bytes put at offsets within it, over what the image
+/// holds there (compared first by its hash). Only what is written is here.
+pub type Edit = Vec<(usize, Vec<u8>)>;
+
+/// The whole place replaced by `code`.
+fn whole(code: Vec<u8>) -> Edit {
+    vec![(0, code)]
+}
+
+/// `mov ecx, tier ; nop` over a 6-byte `mov ecx, [rsi+d]` before a call.
+fn ecx_tier(tier: u32) -> Edit {
+    let mut c = vec![0xb9];
+    c.extend(tier.to_le_bytes());
+    c.push(0x90);
+    vec![(0, c)]
+}
+
+/// `mov cl, 0` and four `nop`s over a 6-byte `mov cl, [rsi+d]`.
+const CL_ZERO: [u8; 6] = [0xb1, 0x00, 0x90, 0x90, 0x90, 0x90];
+
+/// What goes at [`SHADOW_RES`] for a size in pixels: 512 and 768 replace the
+/// 1024 it starts with and skip the table; 1024 skips it; 1280, 1536 and 2048
+/// are the table's tiers 1, 0 and 2.
+pub fn shadow_res_edit(px: u32) -> Option<Edit> {
+    // `mov edx, tier` and then either `jmp` past the table read or the
+    // `mov eax, edx` it starts with.
+    let tier = |t: u32, skip: bool| {
+        let mut c = vec![0xba];
+        c.extend(t.to_le_bytes());
+        c.extend(if skip { [0xeb, 0x0b] } else { [0x89, 0xd0] });
+        (12, c)
+    };
+    let esi = |v: u32| {
+        let mut c = vec![0xbe];
+        c.extend(v.to_le_bytes());
+        (7, c)
+    };
+    Some(match px {
+        512 | 768 => vec![esi(px), tier(1, true)],
+        1024 => vec![tier(1, true)],
+        1280 => vec![tier(1, false)],
+        1536 => vec![tier(0, false)],
+        2048 => vec![tier(2, false)],
+        _ => return None,
+    })
+}
+
+/// What goes at [`WORLD_LOD_DIST_SCALE`] (65 bytes): the three distances
+/// squared and times `xmm0` as before, and times `scale` squared.
+pub fn world_dist_code(scale: f32) -> Vec<u8> {
+    let at = WORLD_LOD_DIST_SCALE.at;
+    let mut c = vec![0xb8];
+    c.extend((scale * scale).to_bits().to_le_bytes()); // mov eax, scale²
+    c.extend([0xc5, 0xf9, 0x6e, 0xc8]); // vmovd xmm1, eax
+    c.extend([0xc5, 0xfa, 0x59, 0xc1]); // vmulss xmm0, xmm0, xmm1
+    c.extend([0xc5, 0xf8, 0xc6, 0xc0, 0x00]); // vshufps xmm0, xmm0, xmm0, 0
+    c.extend([0xc5, 0xf8, 0x10, 0x0d]); // vmovups xmm1, [rip+d]
+    c.extend(rel(WORLD_LOD_TABLE, at + c.len() + 4));
+    c.extend([0xc5, 0xf0, 0x59, 0xc9]); // vmulps xmm1, xmm1, xmm1
+    c.extend([0xc5, 0xf0, 0x59, 0xc8]); // vmulps xmm1, xmm1, xmm0
+    c.extend([0x48, 0x8b, 0x07]); // mov rax, [rdi]
+    c.extend([0xc5, 0xf8, 0x13, 0x08]); // vmovlps [rax], xmm1
+    c.extend([0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02]); // vextractps [rax+8], xmm1, 2
+    c.resize(WORLD_LOD_DIST_SCALE.len, 0x90);
+    c
+}
+
+/// The switch `var`, trimmed and lower case, if set.
+fn spec(var: &str) -> Option<String> {
+    std::env::var(var).ok().map(|s| s.trim().to_ascii_lowercase())
+}
+
+/// A tier of 0 to 3 by number or name.
+fn tier(s: &str) -> Option<u32> {
+    match s {
+        "0" | "low" => Some(0),
+        "1" | "med" => Some(1),
+        "2" | "high" => Some(2),
+        "3" | "ultra" => Some(3),
+        _ => None,
+    }
+}
+
+/// The places the quality switches ask for, with their edits and the value
+/// said in the log.
+pub fn asked_quality() -> Vec<(&'static Site, Edit, String)> {
+    let mut asked: Vec<(&'static Site, Edit, String)> = Vec::new();
+    let off = |s: &str| matches!(s, "0" | "off" | "low" | "false");
+    if let Some(s) = spec("VICTORY_LOW_SHADOWS") {
+        let px = match s.as_str() {
+            "micro" => Some(512),
+            "2" | "ultra" => Some(1024),
+            "1" | "low" => Some(1280),
+            "med" => Some(1536),
+            "high" => Some(2048),
+            n => n.parse().ok(),
+        };
+        match px.and_then(|px| shadow_res_edit(px).map(|e| (px, e))) {
+            Some((px, e)) => asked.push((&SHADOW_RES, e, format!("{px} px"))),
+            None => tracing::warn!(value = s, "detail: VICTORY_LOW_SHADOWS takes 512, 768, 1024, 1280, 1536 or 2048"),
+        }
+    }
+    if let Some(n) = spec("VICTORY_SHADOW_CASCADES").and_then(|s| s.parse::<u32>().ok()).filter(|n| (1..=3).contains(n)) {
+        asked.push((&SHADOW_CASCADE_COUNT, vec![(6, n.to_le_bytes().to_vec())], format!("{n}")));
+    }
+    if spec("VICTORY_SHADOW_DIST").is_some_and(|s| matches!(s.as_str(), "0" | "low" | "min" | "off")) {
+        // vxorps xmm0, xmm0, xmm0 ; four nops.
+        let zero = vec![0xc5, 0xf8, 0x57, 0xc0, 0x90, 0x90, 0x90, 0x90];
+        asked.push((&SHADOW_DIST_EXT, whole(zero.clone()), "min".into()));
+        asked.push((&SHADOW_DIST_CASCADES, whole(zero), "min".into()));
+    }
+    if spec("VICTORY_GRASS_SHADOWS").is_some_and(|s| off(&s)) {
+        asked.push((&SHADOW_GRASS_CALL, ecx_tier(0), "off".into()));
+    }
+    if spec("VICTORY_SHADOW_EXTRAS").is_some_and(|s| off(&s)) {
+        // mov cl, 0 ... and mov al, 0 at the second read.
+        let edit = vec![(0, CL_ZERO.to_vec()), (20, vec![0xb0, 0x00, 0x90, 0x90, 0x90, 0x90])];
+        asked.push((&SHADOW_ALPHA_PARTICLE, edit, "off".into()));
+    }
+    if spec("VICTORY_LOW_VOLUMETRIC").is_some_and(|s| matches!(s.as_str(), "1" | "on" | "low" | "128")) {
+        asked.push((&VOLUMETRIC_RES, vec![(16, vec![0x90; 3])], "128 px, 7 levels".into()));
+    }
+    if let Some(t) = spec("VICTORY_VOLUMETRIC_QUALITY").as_deref().and_then(tier) {
+        asked.push((&VOL_RAYMARCH_CALL, ecx_tier(t), format!("{t}")));
+        asked.push((&VOL_LIGHT_CALL, ecx_tier(t), format!("{t}")));
+    }
+    if spec("VICTORY_TREE_TESS").is_some_and(|s| matches!(s.as_str(), "0" | "off" | "false")) {
+        asked.push((&TREE_TESS_CALL, vec![(0, CL_ZERO.to_vec())], "off".into()));
+    }
+    if let Some(t) = spec("VICTORY_TREE_QUALITY").as_deref().and_then(tier) {
+        asked.push((&TREE_QUAL_1_CALL, ecx_tier(t), format!("{t}")));
+        asked.push((&TREE_QUAL_2_CALL, ecx_tier(t), format!("{t}")));
+    }
+    if spec("VICTORY_FOLIAGE_TIER").is_some_and(|s| matches!(s.as_str(), "0" | "low" | "off")) {
+        asked.push((&FOLIAGE_LOD_TIER, ecx_tier(0), "0".into()));
+    }
+    if spec("VICTORY_TESS_LOW").is_some_and(|s| matches!(s.as_str(), "1" | "on" | "low" | "true")) {
+        // mov ecx, 0 ; nop ; mov edx, 0 ; nop
+        let edit = vec![(0, vec![0xb9, 0, 0, 0, 0, 0x90, 0xba, 0, 0, 0, 0, 0x90])];
+        asked.push((&TESS_DEEPSURF_CALL, edit, "low".into()));
+    }
+    if spec("VICTORY_ITER_TIER").is_some_and(|s| matches!(s.as_str(), "0" | "low" | "off")) {
+        // xor ecx, ecx ; xor edx, edx ; five nops
+        let edit = vec![(0, vec![0x31, 0xc9, 0x31, 0xd2, 0x90, 0x90, 0x90, 0x90, 0x90])];
+        asked.push((&SUBSYSTEM_ITER_TIER, edit, "0".into()));
+    }
+    if let Some(scale) = spec("VICTORY_WORLD_DIST_SCALE").and_then(|s| s.parse::<f32>().ok()).filter(|s| s.is_finite() && (0.05..1.0).contains(s)) {
+        asked.push((&WORLD_LOD_DIST_SCALE, whole(world_dist_code(scale)), format!("{scale:.2}")));
+    }
+    asked
+}
 
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
@@ -180,18 +487,21 @@ pub enum Patched {
     Failed(&'static str),
 }
 
-/// Writes `code` at `site` if its bytes are the expected ones.
+/// Makes `edit` at `site` if its bytes are the expected ones.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
+unsafe fn write(base: usize, size: usize, site: &Site, edit: &Edit) -> Patched {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    if code.len() != site.len || site.at.checked_add(site.len).is_none_or(|end| end > size) {
+    if edit.iter().any(|(at, b)| at + b.len() > site.len) {
+        return Patched::Failed("the change is longer than the place");
+    }
+    if site.at.checked_add(site.len).is_none_or(|end| end > size) {
         return Patched::Failed("outside the image");
     }
     let at = base + site.at;
@@ -199,6 +509,10 @@ unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, site.len) };
     if blake3::hash(bytes).to_hex().as_str() != site.hash {
         return Patched::Differs;
+    }
+    let mut code = bytes.to_vec();
+    for (offset, b) in edit {
+        code[*offset..offset + b.len()].copy_from_slice(b);
     }
     let mut old = 0;
     // SAFETY: the place is inside the image and no code runs yet; the
@@ -261,21 +575,22 @@ fn hold(base: usize, held: Vec<(usize, f32)>) {
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
-    let mut asked: Vec<(&'static Site, Vec<u8>, String, Vec<(usize, f32)>)> = Vec::new();
+    let mut asked: Vec<(&'static Site, Edit, String, Vec<(usize, f32)>)> = Vec::new();
     if let Some(s) = asked_lod_scale() {
         let metres = s.clamp(0.0, 1.0) * 950.0 + 50.0;
-        asked.push((&LOD_SCALE, lod_scale_code(s), format!("{s} ({metres:.0} m)"), vec![(LOD_SCALE_GLOBAL, s), (LOD_METRES_GLOBAL, metres)]));
+        asked.push((&LOD_SCALE, whole(lod_scale_code(s)), format!("{s} ({metres:.0} m)"), vec![(LOD_SCALE_GLOBAL, s), (LOD_METRES_GLOBAL, metres)]));
     }
     if let Some(t) = asked_small_cull() {
-        asked.push((&SMALL_CULL, small_cull_code(t), format!("{t}"), vec![(SMALL_CULL_GLOBAL, t)]));
+        asked.push((&SMALL_CULL, whole(small_cull_code(t)), format!("{t}"), vec![(SMALL_CULL_GLOBAL, t)]));
     }
     if let Some(b) = asked_vehicle_lod_bias() {
-        asked.push((&VEHICLE_LOD_BIAS, vehicle_lod_bias_code(b), format!("{b}"), vec![(VEHICLE_LOD_BIAS_GLOBAL, b)]));
+        asked.push((&VEHICLE_LOD_BIAS, whole(vehicle_lod_bias_code(b)), format!("{b}"), vec![(VEHICLE_LOD_BIAS_GLOBAL, b)]));
     }
+    asked.extend(asked_quality().into_iter().map(|(site, edit, value)| (site, edit, value, Vec::new())));
     let mut held = Vec::new();
-    for (site, code, value, globals) in asked {
+    for (site, edit, value, globals) in asked {
         // SAFETY: the caller's promise.
-        let done = unsafe { write(base, size, site, &code) };
+        let done = unsafe { write(base, size, site, &edit) };
         let offset = format!("{:#x}", site.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, what = site.what, value, "detail: patched"),
@@ -333,9 +648,32 @@ mod tests {
 
     #[test]
     fn the_places_have_whole_hashes() {
-        for site in [LOD_SCALE, SMALL_CULL, VEHICLE_LOD_BIAS] {
+        for site in ALL {
             assert_eq!(site.hash.len(), 64);
+            assert!(site.hash.bytes().all(|b| b.is_ascii_hexdigit()));
         }
+    }
+
+    #[test]
+    fn the_places_do_not_overlap() {
+        let mut spans: Vec<(usize, usize)> = ALL.iter().map(|s| (s.at, s.at + s.len)).collect();
+        spans.sort();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "{spans:x?}");
+    }
+
+    #[test]
+    fn the_edits_fit_their_places() {
+        for px in [512, 768, 1024, 1280, 1536, 2048] {
+            let e = shadow_res_edit(px).unwrap();
+            assert!(e.iter().all(|(at, b)| at + b.len() <= SHADOW_RES.len));
+        }
+        assert!(shadow_res_edit(1000).is_none());
+        let w = world_dist_code(0.5);
+        assert_eq!(w.len(), WORLD_LOD_DIST_SCALE.len);
+        assert_eq!(f32::from_bits(u32::from_le_bytes(w[1..5].try_into().unwrap())), 0.25);
+        // The table read's displacement counts from the end of `vmovups`.
+        assert_eq!(target(WORLD_LOD_DIST_SCALE.at, &w, 26), WORLD_LOD_TABLE);
+        assert_eq!(ecx_tier(2), vec![(0, vec![0xb9, 2, 0, 0, 0, 0x90])]);
     }
 
     #[test]

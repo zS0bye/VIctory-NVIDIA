@@ -307,11 +307,53 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// [`next_pressure`]'s commit half alone, with the same lines.
+fn next_commit_pressure(was: bool, commit: u64) -> bool {
+    if was { commit < 6 * GIB } else { commit <= 4 * GIB }
+}
+
+/// Commit headroom is low ([`next_commit_pressure`]), as of the last [`refresh`].
+static COMMIT_PRESSURED: AtomicBool = AtomicBool::new(false);
+
+/// Whether texture prefetch is held to its low-memory share
+/// ([`prefetch_limit`]'s `pressure`).
+///
+/// What that limit guards against is commit running out (an allocation that
+/// fails aborts the process). Taken from [`pressured`], it also held textures
+/// back whenever little physical memory was free, though commit was
+/// plentiful, and a 16 GB PC running the title has under 3 GB free all the
+/// time: on an RTX 3050 8 GB with 16 GB of RAM (2026-12-04, Series S) the
+/// limit came on a minute in, at 2,982 MB free with 39,425 MB left to commit,
+/// and stayed for the run, while the textures picked by index waited behind
+/// the neutral stand-in (80 to 20,000 due, the oldest thousands of frames).
+/// So it follows commit alone now, as trustno1's darner does (`residency.rs`,
+/// `texture_pressured`); the rest of what [`pressured`] does (spare scratch
+/// and idle upload storage given back) is as before, and [`critical_commit`]
+/// still holds prefetch to 16 MB when commit nearly runs out.
+/// `VICTORY_PREFETCH_PRESSURE=physical`: as before.
+pub(crate) fn texture_pressured() -> bool {
+    static PHYSICAL: OnceLock<bool> = OnceLock::new();
+    if *PHYSICAL.get_or_init(|| std::env::var("VICTORY_PREFETCH_PRESSURE").is_ok_and(|v| v.trim() == "physical")) {
+        return pressured();
+    }
+    COMMIT_PRESSURED.load(Ordering::Relaxed)
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    let commit_was = COMMIT_PRESSURED.load(Ordering::Relaxed);
+    let commit_now = next_commit_pressure(commit_was, commit);
+    if commit_now != commit_was {
+        COMMIT_PRESSURED.store(commit_now, Ordering::Relaxed);
+        tracing::info!(
+            available_commit_mib = commit >> 20,
+            "texture prefetch {} (commit headroom)",
+            if commit_now { "limited" } else { "no longer limited" }
+        );
+    }
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
