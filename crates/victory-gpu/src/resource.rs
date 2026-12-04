@@ -275,7 +275,8 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// nothing. There 8-bit RGBA stands in: the same channels in the same
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
 /// The title also renders to R9G9B9E5 (67), which no PC GPU does: 16-bit
-/// float RGBA stands in, with at least R9G9B9E5's precision and range.
+/// float RGBA stands in, with at least R9G9B9E5's precision and range, or
+/// R11G11B10_FLOAT when asked for ([`e5_stand_in`]).
 /// The title's pipelines and views of such targets name the stand-in too
 /// ([`view_format`], the host view checks).
 /// shortcut: copies between such a target and a texture the title fills
@@ -317,10 +318,109 @@ pub(crate) fn target_format(format: u32) -> u32 {
             })
         });
         if refused[i] {
-            return STAND_INS[i].1;
+            // (Asked here, where the host is known to exist: the choice is
+            // kept for the run, and one made before the device would be 10.)
+            return if format == 67 { e5_stand_in() } else { STAND_INS[i].1 };
         }
     }
     format
+}
+
+/// The stand-in for the title's R9G9B9E5 (67) targets ([`target_format`]):
+/// R16G16B16A16_FLOAT (10), 64 bits a texel, or with
+/// `VICTORY_E5_TARGETS=r11g11b10` R11G11B10_FLOAT (26), 32 bits a texel as
+/// on the console. R11G11B10 is unsigned and without alpha as R9G9B9E5 is,
+/// with 6, 6 and 5 bits of mantissa against its 9 (each channel its own
+/// exponent instead of one shared, so dark channels beside a bright one
+/// keep more). Half the bytes of every pass that writes or reads such a
+/// target: on a card with a narrow memory bus (an RTX 3050 or 4060, 128
+/// bits) that is what those passes wait for. Taken only where the host
+/// renders to R11G11B10, writes it as unordered access and loads and stores
+/// it typed; else 10, as before.
+///
+/// Why nothing else changes with it: every place that names a format for
+/// these targets asks [`target_format`] (texture creation and its clear
+/// value, pipeline target formats, target and shader views, the format
+/// support the title queries), and [`stands_in`] compares with it, so copies
+/// between such a target and title-format texels stay skipped. The alias
+/// copies (`crate::texture::alias`) never take a stand-in as either side:
+/// the written texture must be in its own format ([`alias_with`]) and the
+/// placed view one the title fills ([`fills`]). The present composes an
+/// R11G11B10 scene into half floats (`crate::compose::view`), and the
+/// upscalers take R11G11B10 colour. Off by default: pipelines name another
+/// target format with it, so a pipeline book made without it is missed
+/// (made again on first use), and its picture is not yet checked here.
+///
+/// From mandy (leonida-gpu 74687a0b4 and f59eda79e, `LEONIDA_E5_TARGETS`),
+/// after VIctoryUnified (Keel62155, GPL-3.0; `VICTORY_E5_TARGETS`), whose
+/// notes measure an RTX 4060 8 GB at one place: 60.2 -> 51.2 ms a frame, no
+/// banding. Mandy's own run (RTX 4060 Ti 16 GB, Series X, 1440p, four
+/// starts, 2026-11-28) saw no gain beyond one start's spread, so there it
+/// stays asked for too; a card that waits on memory is the one to try it on.
+pub(crate) fn e5_stand_in() -> u32 {
+    static STAND_IN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STAND_IN.get_or_init(|| {
+        let asked = std::env::var("VICTORY_E5_TARGETS").ok();
+        #[cfg(windows)]
+        let host_takes = || {
+            use windows::Win32::Graphics::Direct3D12::*;
+            let Some(host) = crate::host::host() else {
+                return false;
+            };
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT,
+                ..Default::default()
+            };
+            // SAFETY: a plain query into our own structure.
+            let asked = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                )
+            };
+            let one = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+            // (Typed loads of R11G11B10 are one of the additional formats,
+            // not every card's; the 16-bit stand-in is in the same list.)
+            let two = D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+            asked.is_ok() && support.Support1.0 & one == one && support.Support2.0 & two == two
+        };
+        #[cfg(not(windows))]
+        let host_takes = || true;
+        let chosen = e5_stand_in_for(asked.as_deref(), host_takes);
+        if asked.is_some() {
+            tracing::info!(
+                format = chosen,
+                "R9G9B9E5 targets: the stand-in (VICTORY_E5_TARGETS; 26 R11G11B10_FLOAT, 10 R16G16B16A16_FLOAT)"
+            );
+        }
+        chosen
+    })
+}
+
+/// [`e5_stand_in`] for the switch's value and whether the host renders to,
+/// writes and loads R11G11B10_FLOAT (asked only when the switch wants it).
+fn e5_stand_in_for(asked: Option<&str>, host_takes: impl FnOnce() -> bool) -> u32 {
+    match asked {
+        Some(v) if v.trim().eq_ignore_ascii_case("r11g11b10") && host_takes() => 26,
+        _ => 10,
+    }
+}
+
+#[cfg(test)]
+mod e5_tests {
+    use super::e5_stand_in_for;
+
+    #[test]
+    fn the_shared_exponent_stand_in_is_r11g11b10_only_when_asked_and_taken() {
+        assert_eq!(e5_stand_in_for(None, || true), 10);
+        assert_eq!(e5_stand_in_for(Some("r11g11b10"), || true), 26);
+        assert_eq!(e5_stand_in_for(Some(" R11G11B10 "), || true), 26);
+        assert_eq!(e5_stand_in_for(Some("r11g11b10"), || false), 10);
+        assert_eq!(e5_stand_in_for(Some("rgba16"), || true), 10);
+        assert_eq!(e5_stand_in_for(Some(""), || panic!("not asked")), 10);
+    }
 }
 
 /// Whether the host copy of the title texture `this` is in a stand-in
