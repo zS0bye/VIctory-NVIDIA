@@ -1809,6 +1809,59 @@ fn small_with_tiles() -> bool {
     crate::asked_for!("VICTORY_SMALL_WITH_TILES")
 }
 
+/// With levels on demand ([`small_with_tiles`]): the bytes (whole console
+/// layouts) of textures made small that this texture pass may let grow
+/// ([`grow_small`]); `None` without levels on demand, where the pass grows
+/// them as before.
+///
+/// Why: as on larger cards they grew at every pass with room, and also
+/// without room while texture blocks stood more than 512 MB free, "copies
+/// grown there take no more of it". A copy grown with levels on demand is
+/// made level by level in tiles of its own heaps, not in those blocks: it
+/// does take more of the card. An RTX 3050 run (240 s, Series S) made 32,773
+/// copies small and grew all 32,773, the card over its line the whole time
+/// with 450 to 900 MB free in blocks: 6.29 GB of the card in use instead of
+/// 5.82, 11.4 fps instead of 14.6, the worst tenth of frames at 3.7 instead
+/// of 8.2. Here they grow only while the queue's use is under its line less
+/// `VICTORY_SMALL_GROW_MARGIN_MB` (512 by default), at most
+/// `VICTORY_SMALL_GROW_MB` (8 by default) a frame, never without room.
+#[cfg(windows)]
+pub(crate) fn small_grow_allowance(memory: Option<[u64; 4]>, room: bool) -> Option<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    if held_only() || !(crate::tiles::wanted() && small_with_tiles()) {
+        return None;
+    }
+    let mb = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default) << 20;
+    static MARGIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static PER_FRAME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let margin = *MARGIN.get_or_init(|| mb("VICTORY_SMALL_GROW_MARGIN_MB", 512));
+    let per_frame = *PER_FRAME.get_or_init(|| mb("VICTORY_SMALL_GROW_MB", 8));
+    let Some([budget, used, ..]) = memory.filter(|_| room) else {
+        return Some(0);
+    };
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SPENT: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    if FRAME.swap(frame, Relaxed) != frame {
+        SPENT.store(0, Relaxed);
+    }
+    let line = room_line(budget).saturating_sub(face_headroom_bytes());
+    let most = grow_allowance(queue_use(memory, used), line, margin, per_frame, SPENT.load(Relaxed));
+    SPENT.fetch_add(most, Relaxed);
+    Some(most)
+}
+
+/// [`small_grow_allowance`] from its parts: the queue's use of the card, its
+/// line, the margin kept under it, the bytes a frame and those spent in it.
+#[cfg(any(windows, test))]
+fn grow_allowance(used: u64, line: u64, margin: u64, per_frame: u64, spent: u64) -> u64 {
+    let under = line.saturating_sub(margin);
+    if used >= under {
+        return 0;
+    }
+    per_frame.saturating_sub(spent).min(under - used)
+}
+
 /// [`small_when_full`] from its parts: the switch, [`held_only`], and
 /// levels on demand with [`small_with_tiles`].
 #[cfg(windows)]
@@ -6440,6 +6493,23 @@ mod tests {
         assert!(small_allowed(true, false, true));
         assert!(!small_allowed(false, true, true));
         assert!(!small_allowed(false, false, true));
+    }
+
+    /// Copies made small with levels on demand grow only under the line less
+    /// the margin, by at most the bytes a frame not spent yet; over it, none.
+    #[test]
+    fn small_copies_grow_only_well_under_the_line_and_a_little_a_frame() {
+        const MB: u64 = 1 << 20;
+        // The RTX 3050 run: 5,896 MB against a line of 4,991.
+        assert_eq!(grow_allowance(5896 * MB, 4991 * MB, 512 * MB, 8 * MB, 0), 0);
+        // At the line less the margin: none either.
+        assert_eq!(grow_allowance(4479 * MB, 4991 * MB, 512 * MB, 8 * MB, 0), 0);
+        // Well under: a frame's bytes, less what the frame spent.
+        assert_eq!(grow_allowance(3000 * MB, 4991 * MB, 512 * MB, 8 * MB, 0), 8 * MB);
+        assert_eq!(grow_allowance(3000 * MB, 4991 * MB, 512 * MB, 8 * MB, 6 * MB), 2 * MB);
+        assert_eq!(grow_allowance(3000 * MB, 4991 * MB, 512 * MB, 8 * MB, 9 * MB), 0);
+        // Just under: no further than the margin.
+        assert_eq!(grow_allowance(4476 * MB, 4991 * MB, 512 * MB, 8 * MB, 0), 3 * MB);
     }
 
     /// A texture made small is a plain copy of its small levels, never a

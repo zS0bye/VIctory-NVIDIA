@@ -4270,13 +4270,24 @@ impl State {
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
+            // With levels on demand, textures made small grow under their
+            // own rule, never without room (`resource::small_grow_allowance`).
+            let tiles_grow = crate::resource::small_grow_allowance(memory, room);
             if room {
                 host.texture_slots_room(frame);
                 // And the textures made small for want of room get their
                 // levels, a part each pass (their copies are made at the
                 // next pass; the queue asks for room every 32 MiB).
-                crate::resource::grow_small(GROW_PER_PASS);
-            } else if let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
+                match tiles_grow {
+                    Some(0) => {}
+                    Some(most) => {
+                        crate::resource::grow_small(most);
+                    }
+                    None => {
+                        crate::resource::grow_small(GROW_PER_PASS);
+                    }
+                }
+            } else if tiles_grow.is_none() && let Some(free) = crate::pool::texture_room().checked_sub(GROW_KEEP_FREE).filter(|&f| f > 0) {
                 // No room on the card, but blocks of the texture pool that
                 // are already the card's stand partly free (run lt6: 1.5 GB
                 // of 4.5 GB, for minutes): copies grown there take no more
